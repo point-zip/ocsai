@@ -324,6 +324,12 @@ async def _solve(title: str, options_raw: str, qtype: str, images: list[str]) ->
         if not answer_text and isinstance(blanks, list) and blanks:
             answer_text = build_answer_string(qtype, str(blanks[0]), options)
 
+    # 纯文本兜底：模型未按 JSON 输出时，payload 里只有 text
+    if not answer_text:
+        _text = payload.get("text")
+        if isinstance(_text, str) and _text.strip():
+            answer_text = build_answer_string(qtype, _text.strip(), options)
+
     if not _is_meaningful_answer(answer_text):
         _stat("empty")
         return {"ok": False, "reason": "unmatched"}

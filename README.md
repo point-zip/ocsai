@@ -203,6 +203,33 @@ OCS 的连接探测 `probeAnswerer` 先发 **HEAD**，遇到 `405/501` 才退回
 服务端**拿不到空位数**，只能靠 AI 从题干数 `____` 推断。
 数错了脚本判 `finish:false`，该题留空，不影响其他题。
 
+### 模型没按 JSON 输出也能用
+
+开了 `json_schema` 也不代表模型一定遵守——有些网关会直接忽略 `text.format`，
+把答案当普通文本吐出来：
+
+```
+WARNING [ai] AI 输出无法解析为 JSON: D
+```
+
+早期版本遇到这种情况整题丢弃。现在 `parse_answer_payload` 会多走一层兜底：
+
+| 模型输出 | 解析结果 |
+|---|---|
+| `D` / `D.` / `d` | `letters: ["D"]` |
+| `答案：D` / `正确答案是D` / `选项D` | `letters: ["D"]` |
+| `A,C` / `AC` / `A、C` | `letters: ["A","C"]` |
+| `增加人工` | `text`，再按选项原文匹配 |
+| `对` / `错误` | `text`，走判断题词表 |
+| `["D"]` / `["线粒体","叶绿体"]` | JSON 数组也认 |
+
+兜底置信度固定为 `0.8`（`PLAIN_TEXT_CONFIDENCE`），高于默认阈值 `0.55`。
+如果 `OCS_MIN_CONFIDENCE` 调到 `0.8` 以上，纯文本答案会被判为低置信度而不作答。
+
+> 纯字母串必须**整体**都是字母才会被当选项号。
+> `根据分析，可能是 D` 这种带解释的长文本不会被截断成 `D`，
+> 而是整段走文本匹配——避免把模棱两可的回答误判成确定选项。
+
 ---
 
 ## 部署到服务器 + nginx
@@ -425,11 +452,12 @@ python migrate_cache.py --src cache.sqlite3 --in-place --verify
 
 ```bash
 python test_resolve.py      # 答案归一化（7 用例，纯逻辑，不需要网络）
+python test_fallback.py     # 纯文本兜底（25 用例，含 server 接线验证）
 python test_e2e.py          # 端到端（自动起 mock AI，16 项断言）
 python test_script_sim.py   # 全链路：模拟脚本占位符替换 + handler + resolveSingle
 ```
 
-三个都应是 `0 failed`。
+四个都应是 `0 failed`。
 
 `test_script_sim.py` 会用 `node` 真实执行脚本里的 `Function(handler)()`，
 确保配置不是"看起来对"而是真能跑通。**需要装 Node.js**。
@@ -444,6 +472,7 @@ python test_script_sim.py   # 全链路：模拟脚本占位符替换 + handler 
 | 卡片显示"连接失败（401）" | `OCS_API_TOKEN` 设了但脚本没带 `X-API-Token` 头 |
 | 提示"你还没设置题库" | 配置没粘进去，或 JSON 格式错 |
 | 一直"题库没搜索到答案" | `/solve` 返回 `ok:false`，看服务端日志 |
+| 日志出现"AI 输出无法解析为 JSON" | 模型没按 schema 输出。已内置纯文本兜底；若仍失败，把该行原始输出贴到 issue |
 | 答案错位（选了别的选项） | 选项含特殊字符，检查 `normalize.py` 的 `strip_prefix` |
 | 填空题全空 | AI 数错空位数，看题干 `____` 的写法 |
 | 请求 60s 超时 | `OCS_AI_TIMEOUT` 太大或模型太慢 |
@@ -474,6 +503,7 @@ ocs-ai-tiku/
 ├── migrate_cache.py    旧缓存库 key 迁移
 ├── ocs-config.json     粘贴进脚本的题库配置
 ├── test_resolve.py     归一化单元测试
+├── test_fallback.py    纯文本兜底测试
 ├── test_e2e.py         端到端测试（mock AI）
 ├── test_script_sim.py  脚本全链路模拟
 ├── requirements.txt

@@ -10,6 +10,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
+import unicodedata
 from typing import Any
 
 import httpx
@@ -121,8 +123,100 @@ def extract_output_text(data: dict[str, Any]) -> str:
     return "\n".join(texts).strip()
 
 
+# ---- 纯文本兜底解析 ----
+# 部分网关/模型会忽略 json_schema，直接返回 "D" / "D." / "答案：D" / "对" / "光合作用"。
+# 不兜底的话这些答案会被整题丢弃，日志里只看到「AI 输出无法解析为 JSON」。
+_ANSWER_PREFIX_RE = re.compile(r"^(?:正确|最终|参考)?答案\s*(?:是|为|:|：)?\s*")
+_PICK_LETTER_RE = re.compile(
+    r"^(?:选项|应选|选择|选)\s*(?:是|为|:|：)?\s*([A-Za-z])[\s。．.]*$"
+)
+_LETTERS_ONLY_RE = re.compile(
+    r"^[A-Za-z](?:[\s,，、;；/|]*[A-Za-z])*[\s,，、;；/|]*$"
+)
+_STRIP_CHARS = "。．.！!：:，,、 \t\r\n\"'"
+
+# 纯文本兜底的置信度。模型确实答了题，只是没按格式输出，
+# 所以给一个「格式推断」的中等值，而不是 0（那等于丢弃）。
+PLAIN_TEXT_CONFIDENCE = 0.8
+
+
+def _letters_from(text: str) -> list[str]:
+    """从纯字母串中提取去重后的字母列表，保持原顺序。"""
+    seen: set[str] = set()
+    out: list[str] = []
+    for ch in text:
+        if ch.isascii() and ch.isalpha():
+            c = ch.upper()
+            if c not in seen:
+                seen.add(c)
+                out.append(c)
+    return out
+
+
+def _payload_from_list(v: list) -> dict[str, Any]:
+    """兼容模型直接返回 JSON 数组，如 ["D"] 或 ["线粒体","叶绿体"]。"""
+    items = [str(x).strip() for x in v if str(x).strip()]
+    if not items:
+        return {}
+    if all(re.fullmatch(r"[A-Za-z]", x) for x in items):
+        return {
+            "letters": _letters_from("".join(items)),
+            "blanks": [],
+            "confidence": PLAIN_TEXT_CONFIDENCE,
+            "text": "",
+        }
+    return {
+        "letters": [],
+        "blanks": items,
+        "confidence": PLAIN_TEXT_CONFIDENCE,
+        "text": "",
+    }
+
+
+def _fallback_from_text(raw: str) -> dict[str, Any]:
+    """把非 JSON 的自由文本解释成标准 payload。
+
+    - 纯字母（D / A,C / AB）              -> letters
+    - 答案前缀（答案：D / 正确答案是D）    -> 剥前缀后按上一条判断
+    - 选项前缀（选项D）                   -> letters
+    - 其余文本（光合作用 / 对 / 错误）     -> text，交给 build_answer_string 匹配选项
+    """
+    s = unicodedata.normalize("NFKC", raw or "").strip()
+    if not s:
+        return {}
+
+    s = _ANSWER_PREFIX_RE.sub("", s)
+    m = _PICK_LETTER_RE.match(s)
+    if m:
+        s = m.group(1)
+    s = s.strip(_STRIP_CHARS)
+    if not s:
+        return {}
+
+    if _LETTERS_ONLY_RE.match(s):
+        letters = _letters_from(s)
+        if letters:
+            return {
+                "letters": letters,
+                "blanks": [],
+                "confidence": PLAIN_TEXT_CONFIDENCE,
+                "text": "",
+            }
+
+    return {
+        "letters": [],
+        "blanks": [],
+        "confidence": PLAIN_TEXT_CONFIDENCE,
+        "text": s,
+    }
+
+
 def parse_answer_payload(raw: str) -> dict[str, Any]:
-    """解析模型输出的 JSON，容忍 ```json 围栏与前后杂字符。"""
+    """解析模型输出。
+
+    依次尝试：JSON 对象 -> JSON 数组 -> ```json 围栏 -> 大括号块 -> 纯文本兜底。
+    最后一步是关键：某些网关忽略 json_schema，直接回 "D"，不兜底就会整题丢弃。
+    """
     if not raw:
         return {}
     s = raw.strip()
@@ -131,15 +225,19 @@ def parse_answer_payload(raw: str) -> dict[str, Any]:
         if s.lstrip().lower().startswith("json"):
             s = s.lstrip()[4:]
         s = s.strip().rstrip("`").strip()
+
     try:
         v = json.loads(s)
         if isinstance(v, dict):
             return v
+        if isinstance(v, list):
+            return _payload_from_list(v)
     except (json.JSONDecodeError, ValueError):
         pass
 
     # 退化：抓第一个大括号块
-    start, end = s.find("{"), s.rfind("}")
+    start = s.find("{")
+    end = s.rfind("}")
     if 0 <= start < end:
         try:
             v = json.loads(s[start : end + 1])
@@ -147,7 +245,8 @@ def parse_answer_payload(raw: str) -> dict[str, Any]:
                 return v
         except (json.JSONDecodeError, ValueError):
             pass
-    return {}
+
+    return _fallback_from_text(s)
 
 
 async def _post_with_retry(
