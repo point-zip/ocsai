@@ -221,45 +221,44 @@ def _is_meaningful_answer(answer: Any) -> bool:
     return True
 
 
-async def _solve(title: str, options_raw: str, qtype: str, images: list[str]) -> dict[str, Any]:
-    options = split_options(options_raw)
-    qtype = (qtype or "").strip().lower()
-    if qtype not in ("single", "multiple", "judgement", "completion"):
-        qtype = "unknown"
+# 空答案类失败：这些结果说明模型没给出可用答案，值得再问一次。
+# 传输层错误和 429/5xx 已经在 ai_client 内部重试过，不在这里重复。
+_EMPTY_REASONS = frozenset({"no_payload", "unmatched", "index_out_of_range"})
 
-    # 缓存是同步 SQLite，丢线程池：不能在事件循环里 fsync 阻塞整个服务。
-    cached = await asyncio.to_thread(cache.get, title, options, qtype, images)
-    if cached is not None:
-        if _is_meaningful_answer(cached.get("answer")):
-            _stat("cache_hit")
-            cached = dict(cached)
-            cached["cached"] = True
-            return cached
-        # 旧版本把空答案当成功写过缓存，命中后直接返回等于这题永远答不出。
-        # 删掉这条脏记录，当作未命中重新作答。
-        log.info("丢弃历史空答案缓存: %s", title[:40])
-        stale_key = cache.make_key(title, options, qtype, images)
-        await asyncio.to_thread(cache.delete, stale_key)
 
+def _empty_result(reason: str) -> dict[str, Any]:
+    """空答案类的失败结果。ok:false + reason，没有 question/type/confidence。"""
+    return {"ok": False, "reason": reason}
+
+
+async def _attempt(
+    title: str,
+    options: list[str],
+    qtype: str,
+    images: list[str],
+) -> dict[str, Any]:
+    """调一次 AI 并构造答案。成功返回带 ok:true 的完整结果，失败返回 ok:false。
+
+    不写缓存：写不写由调用方决定，重试时中间失败的结果不该落盘。
+    """
     try:
         _stat("ai_calls")
         payload = await ask_ai(title, options, qtype, images)
     except httpx.TimeoutException:
         _stat("errors")
         log.warning("AI 超时 %ss，题目: %s", settings.ai_timeout, title[:40])
-        return {"ok": False, "reason": "timeout"}
+        return _empty_result("timeout")
     except httpx.HTTPError as e:
         _stat("errors")
         log.error("AI 网络错误: %s", e)
-        return {"ok": False, "reason": "network"}
+        return _empty_result("network")
     except Exception as e:  # noqa: BLE001
         _stat("errors")
         log.exception("AI 调用异常: %s", e)
-        return {"ok": False, "reason": "exception"}
+        return _empty_result("exception")
 
     if not payload:
-        _stat("empty")
-        return {"ok": False, "reason": "no_payload"}
+        return _empty_result("no_payload")
 
     confidence = payload.get("confidence")
     # bool 是 int 的子类：模型返回 true 时不能被当成 1.0
@@ -267,14 +266,13 @@ async def _solve(title: str, options_raw: str, qtype: str, images: list[str]) ->
         confidence = 0.0
     confidence = float(confidence)
     if confidence < settings.min_confidence:
-        _stat("empty")
         log.info(
             "置信度 %.2f 低于阈值 %.2f，拒绝作答: %s",
             confidence,
             settings.min_confidence,
             title[:40],
         )
-        return {"ok": False, "reason": "low_confidence"}
+        return _empty_result("low_confidence")
 
     letters = payload.get("letters") or []
     blanks = payload.get("blanks") or []
@@ -300,7 +298,6 @@ async def _solve(title: str, options_raw: str, qtype: str, images: list[str]) ->
             if out_of_range:
                 # AI 幻觉出页面不存在的字母。宁可判失败也不要给半截答案：
                 # 多选题丢一项必然判错，单选题错位会填错选项。
-                _stat("empty")
                 log.warning(
                     "AI 返回越界字母 letters=%s idxs=%s 选项数=%d，题目: %s",
                     letter_str,
@@ -308,7 +305,7 @@ async def _solve(title: str, options_raw: str, qtype: str, images: list[str]) ->
                     len(options),
                     title[:40],
                 )
-                return {"ok": False, "reason": "index_out_of_range"}
+                return _empty_result("index_out_of_range")
             picked = [options[i] for i in idxs]
             if picked:
                 if qtype == "judgement":
@@ -331,10 +328,9 @@ async def _solve(title: str, options_raw: str, qtype: str, images: list[str]) ->
             answer_text = build_answer_string(qtype, _text.strip(), options)
 
     if not _is_meaningful_answer(answer_text):
-        _stat("empty")
-        return {"ok": False, "reason": "unmatched"}
+        return _empty_result("unmatched")
 
-    result = {
+    return {
         "ok": True,
         "question": title,
         "answer": answer_text,
@@ -342,8 +338,62 @@ async def _solve(title: str, options_raw: str, qtype: str, images: list[str]) ->
         "confidence": confidence,
         "cached": False,
     }
-    await asyncio.to_thread(cache.put, title, options, qtype, result, images)
-    return result
+
+
+async def _solve(title: str, options_raw: str, qtype: str, images: list[str]) -> dict[str, Any]:
+    options = split_options(options_raw)
+    qtype = (qtype or "").strip().lower()
+    if qtype not in ("single", "multiple", "judgement", "completion"):
+        qtype = "unknown"
+
+    # 缓存是同步 SQLite，丢线程池：不能在事件循环里 fsync 阻塞整个服务。
+    cached = await asyncio.to_thread(cache.get, title, options, qtype, images)
+    if cached is not None:
+        if _is_meaningful_answer(cached.get("answer")):
+            _stat("cache_hit")
+            cached = dict(cached)
+            cached["cached"] = True
+            return cached
+        # 旧版本把空答案当成功写过缓存，命中后直接返回等于这题永远答不出。
+        # 删掉这条脏记录，当作未命中重新作答。
+        log.info("丢弃历史空答案缓存: %s", title[:40])
+        stale_key = cache.make_key(title, options, qtype, images)
+        await asyncio.to_thread(cache.delete, stale_key)
+
+    # 空答案重试：次数由 OCS_RETRY_ON_EMPTY 控制（默认 1，即最多问两次）。
+    # 不做时间预算判断——超过脚本 60s 硬超时的风险由启动警告提示。
+    max_tries = 1 + max(0, settings.retry_on_empty)
+    for attempt in range(1, max_tries + 1):
+        result = await _attempt(title, options, qtype, images)
+
+        if result.get("ok"):
+            if attempt > 1:
+                log.info("第 %d 次尝试拿到答案: %s", attempt, title[:40])
+            await asyncio.to_thread(cache.put, title, options, qtype, result, images)
+            return result
+
+        reason = result.get("reason")
+
+        # 只有空答案类失败才重试；超时/网络/低置信度再问一次也是白问
+        if reason not in _EMPTY_REASONS:
+            _stat("empty" if reason in ("no_payload", "unmatched") else "errors")
+            return result
+
+        if attempt < max_tries:
+            log.info(
+                "第 %d/%d 次尝试空答案（%s），重试: %s",
+                attempt,
+                max_tries,
+                reason,
+                title[:40],
+            )
+            continue
+
+        _stat("empty")
+        log.info("第 %d 次尝试仍为空答案（%s），放弃: %s", attempt, reason, title[:40])
+        return result
+
+    return _empty_result("unmatched")  # pragma: no cover
 
 
 @app.api_route("/solve", methods=["GET", "HEAD"])

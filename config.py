@@ -66,6 +66,7 @@ class Settings:
     api_token: str
     admin_token: str
     min_confidence: float
+    retry_on_empty: int
     max_images: int
     max_image_kb: int
     cache_enabled: bool
@@ -94,6 +95,14 @@ class Settings:
             )
         if not 0.0 <= self.min_confidence <= 1.0:
             warn.append(f"OCS_MIN_CONFIDENCE={self.min_confidence} 超出 0~1 范围")
+        if self.retry_on_empty < 0:
+            warn.append(f"OCS_RETRY_ON_EMPTY={self.retry_on_empty} 不能为负，按 0 处理")
+        elif self.retry_on_empty > 0 and self.ai_timeout * (self.retry_on_empty + 1) >= 58:
+            warn.append(
+                f"OCS_RETRY_ON_EMPTY={self.retry_on_empty} × OCS_AI_TIMEOUT={self.ai_timeout}s "
+                "可能超过脚本 60s 硬超时：最坏情况会白烧 token，脚本已放弃。"
+                "建议压低 OCS_AI_TIMEOUT 或减少重试次数"
+            )
         return warn
 
 
@@ -113,6 +122,7 @@ def load_settings() -> Settings:
         api_token=_s("OCS_API_TOKEN", ""),
         admin_token=_s("OCS_ADMIN_TOKEN", ""),
         min_confidence=_f("OCS_MIN_CONFIDENCE", 0.55),
+        retry_on_empty=_i("OCS_RETRY_ON_EMPTY", 1),
         max_images=_i("OCS_MAX_IMAGES", 6),
         max_image_kb=_i("OCS_MAX_IMAGE_KB", 4096),
         cache_enabled=_b("OCS_CACHE_ENABLED", True),

@@ -156,6 +156,7 @@ OCS 的连接探测 `probeAnswerer` 先发 **HEAD**，遇到 `405/501` 才退回
 | `OCS_API_TOKEN` | 空 | 可选的 `/solve` 令牌。留空即不校验，本机自用推荐留空 |
 | `OCS_ADMIN_TOKEN` | 空 | 独立的管理令牌，只用于删除缓存。留空 = 删除功能关闭 |
 | `OCS_MIN_CONFIDENCE` | `0.55` | 低于该置信度直接 `ok:false`，宁可不填也不填错 |
+| `OCS_RETRY_ON_EMPTY` | `1` | 空答案重试次数（0 = 不重试）。见下方「空答案重试」 |
 | `OCS_MAX_IMAGES` | `6` | 单题最多图片数，超限整体拒绝 |
 | `OCS_MAX_IMAGE_KB` | `4096` | 单张图片大小上限（KB），超限整体拒绝 |
 | `OCS_CACHE_ENABLED` | `true` | 答案缓存（SQLite） |
@@ -186,6 +187,34 @@ OCS 的连接探测 `probeAnswerer` 先发 **HEAD**，遇到 `405/501` 才退回
 
 所以 `OCS_AI_TIMEOUT` 必须留足余量。`reasoning_effort=low` 一般 3-8 秒返回，45 秒够用。
 若需更长推理，只能改脚本那一行，或把超时压到 20 秒让脚本跳过（下一轮靠缓存补）。
+
+### 空答案重试
+
+AI 没给出可用答案时会自动再问一次，次数由 `OCS_RETRY_ON_EMPTY` 控制（默认 1，即最多两次）。
+
+**会重试**——这些说明模型没答到点子上，再问一次有意义：
+
+| reason | 含义 |
+|---|---|
+| `no_payload` | AI 返回空内容，或输出无法解析 |
+| `unmatched` | 归一化后凑不出有效答案（含空答案） |
+| `index_out_of_range` | 给了页面不存在的选项字母 |
+
+**不会重试**——再问一次也是白问：
+
+| reason | 为什么不重试 |
+|---|---|
+| `timeout` | 已经耗完 `OCS_AI_TIMEOUT`，再试只会更慢 |
+| `network` | 传输层错误，`ai_client` 内部已退避重试过一次 |
+| `exception` | 程序异常，不是模型的问题 |
+| `low_confidence` | 模型自己说没把握，重问大概率还是没把握 |
+
+> ⚠️ 重试是按配置直接执行的，**不做剩余时间判断**。最坏耗时是
+> `OCS_AI_TIMEOUT × (1 + OCS_RETRY_ON_EMPTY)`。默认 45s 配上 1 次重试，
+> 最坏 90s，已经超过脚本 60s 硬超时——那一次重试等于白烧 token。
+> 启动时 `validate()` 会对此告警。想安全地多试几次，把 `OCS_AI_TIMEOUT` 压到 20 左右。
+
+成功的重试会正常写缓存；全部失败不写缓存，下次请求会重新尝试。
 
 ---
 
