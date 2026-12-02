@@ -33,6 +33,7 @@ from normalize import (
     DEFAULT_SEPARATORS,
     build_answer_string,
     letters_to_indices,
+    match_text_to_options,
     resolve_judgement,
     split_options,
 )
@@ -80,7 +81,10 @@ app.add_middleware(
 )
 
 START_TS = time.time()
-STATS_KEYS = ("requests", "cache_hit", "ai_calls", "errors", "empty")
+# 计数器。failed = 未能正常回答的题目数，按「题」计不按「次」计：
+# 一道题重试 3 次才放弃，只算 1 个 failed。空答案和传输层错误都归到这里，
+# 看板上「多少题没答出来」比区分失败原因更有用。
+STATS_KEYS = ("requests", "cache_hit", "ai_calls", "failed")
 # 本进程计数（"本次运行"）。累计值走 cache 的 counters 表，重启不丢。
 STATS: dict[str, int] = {k: 0 for k in STATS_KEYS}
 
@@ -223,10 +227,13 @@ def _is_meaningful_answer(answer: Any) -> bool:
 
 # 可以用反馈重试的失败：模型这一轮确实回了东西，只是答案不可用。
 # 把它的原始输出 + 哪里不对一起发回去，第二遍通常能改对。
-# 传输层/超时类不在其中：模型根本没看到这道题，喂什么都没用。
-_FEEDBACK_REASONS = frozenset(
-    {"no_payload", "unmatched", "index_out_of_range", "low_confidence"}
-)
+#
+# 刻意排除两类：
+#   传输层/超时 —— 模型根本没看到这道题，喂什么都没用
+#   low_confidence —— 模型说「没把握」通常是题目真的缺信息（听力题没音频、
+#     图片题没图），再问几遍也是同一个答案，纯粹白烧 token。日志里
+#     连续 4 次 confidence 0.00 就是这种。
+_FEEDBACK_REASONS = frozenset({"no_payload", "unmatched", "index_out_of_range"})
 
 # 把 reason 翻译成给模型看的话。写成人话而不是错误码，
 # 模型更容易理解自己错在哪。
@@ -234,13 +241,95 @@ _REASON_HINT = {
     "no_payload": "你没有调用任何工具提交答案",
     "unmatched": "你提交的答案无法对应到题目要求的格式，或者内容为空",
     "index_out_of_range": "你提交的选项字母超出了题目给出的选项范围",
-    "low_confidence": "你给出的置信度过低",
 }
 
 
-def _empty_result(reason: str) -> dict[str, Any]:
-    """空答案类的失败结果。ok:false + reason，没有 question/type/confidence。"""
+def _fail(reason: str) -> dict[str, Any]:
+    """内部失败标记。只有 reason，最终会由 _fallback 转成对外的完整响应。"""
     return {"ok": False, "reason": reason}
+
+
+def _failure_response(
+    title: str,
+    qtype: str,
+    reason: str,
+    confidence: float = 0.0,
+) -> dict[str, Any]:
+    """失败响应。
+
+    字段和成功响应完全一致（question / answer / type / confidence / cached），
+    外加 reason 说明为什么没答出来。answer 为空串——脚本判断的是
+    `res.ok && res.answer`，ok:false 时不会去读它。
+    保持同一套结构，客户端不用为失败单独写一套解析。
+    """
+    return {
+        "ok": False,
+        "question": title,
+        "answer": "",
+        "type": qtype,
+        "confidence": confidence,
+        "cached": False,
+        "reason": reason,
+    }
+
+
+# 兜底答案：答不出来时按配置填一个默认值，免得整题留空。
+# 三项配置留空 = 该题型不填，直接返回 ok:false + reason。
+# 填出来的结果会带 fallback 标记并存进缓存，管理面板上加【未作答】前缀。
+FALLBACK_FLAG = "fallback"
+
+
+def _apply_choice_fallback(raw: str, options: list[str]) -> str:
+    """把选择题兜底值解析成页面上的选项原文。
+
+    支持三种写法：
+      - 单个字母 A/B/C  -> 映射到 options[对应下标] 的原文（脚本才能精确匹配）
+      - 选项原文         -> 归一化后能对上就直接用页面原文
+      - 其它             -> 原样返回，由调用方自己保证可用性
+    """
+    raw = raw.strip()
+    if not raw:
+        return ""
+
+    # 单个字母
+    if len(raw) == 1 and raw.isascii() and raw.isalpha():
+        idx = ord(raw.upper()) - 65
+        if 0 <= idx < len(options) and options[idx].strip():
+            return options[idx]
+        log.warning(
+            "OCS_FALLBACK_CHOICE=%r 超出选项范围（共 %d 项），按原值返回",
+            raw,
+            len(options),
+        )
+        return raw
+
+    # 选项原文：归一化后匹配，返回页面原文
+    hit = match_text_to_options(raw, options)
+    if hit:
+        return hit[0]
+    return raw
+
+
+def _fallback_answer(qtype: str, options: list[str]) -> str:
+    """按配置生成兜底答案。返回空串表示该题型没有配兜底，应返回错误。"""
+    if qtype == "completion":
+        raw = settings.fallback_completion.strip()
+        if not raw:
+            return ""
+        # 填空的格式是 JSON 数组字符串，空位数不知道就先给一个
+        return json.dumps([raw], ensure_ascii=False)
+
+    if qtype == "judgement":
+        raw = settings.fallback_judgement.strip()
+        if not raw:
+            return ""
+        # 归一化成脚本认识的对/错
+        return resolve_judgement(raw) or raw
+
+    raw = settings.fallback_choice
+    if not raw.strip():
+        return ""
+    return _apply_choice_fallback(raw, options)
 
 
 async def _attempt(
@@ -261,20 +350,19 @@ async def _attempt(
             title, options, qtype, images, feedback
         )
     except httpx.TimeoutException:
-        _stat("errors")
+        # 计数统一由 _solve 按最终 reason 记，这里不重复记，
+        # 否则一次超时会被记成两次 errors。
         log.warning("AI 超时 %ss，题目: %s", settings.ai_timeout, title[:40])
-        return _empty_result("timeout"), []
+        return _fail("timeout"), []
     except httpx.HTTPError as e:
-        _stat("errors")
         log.error("AI 网络错误: %s", e)
-        return _empty_result("network"), []
+        return _fail("network"), []
     except Exception as e:  # noqa: BLE001
-        _stat("errors")
         log.exception("AI 调用异常: %s", e)
-        return _empty_result("exception"), []
+        return _fail("exception"), []
 
     if not payload:
-        return _empty_result("no_payload"), output_items
+        return _fail("no_payload"), output_items
 
     confidence = payload.get("confidence")
     # bool 是 int 的子类：模型返回 true 时不能被当成 1.0
@@ -288,7 +376,7 @@ async def _attempt(
             settings.min_confidence,
             title[:40],
         )
-        return _empty_result("low_confidence"), output_items
+        return _fail("low_confidence"), output_items
 
     letters = payload.get("letters") or []
     blanks = payload.get("blanks") or []
@@ -321,7 +409,7 @@ async def _attempt(
                     len(options),
                     title[:40],
                 )
-                return _empty_result("index_out_of_range"), output_items
+                return _fail("index_out_of_range"), output_items
             picked = [options[i] for i in idxs]
             if picked:
                 if qtype == "judgement":
@@ -338,7 +426,7 @@ async def _attempt(
             answer_text = build_answer_string(qtype, str(blanks[0]), options)
 
     if not _is_meaningful_answer(answer_text):
-        return _empty_result("unmatched"), output_items
+        return _fail("unmatched"), output_items
 
     return (
         {
@@ -351,6 +439,42 @@ async def _attempt(
         },
         output_items,
     )
+
+
+async def _fallback(
+    title: str,
+    options: list[str],
+    qtype: str,
+    images: list[str],
+    reason: str,
+) -> dict[str, Any]:
+    """答不出来时的收尾：配了兜底就填，没配就返回错误。
+
+    兜底值来自 OCS_FALLBACK_CHOICE / _JUDGEMENT / _COMPLETION，
+    对应题型留空就退回 ok:false + reason（空答案也走这条）。
+    填了兜底的话会带 fallback 标记、照常存进缓存——下次直接命中不再烧 token，
+    管理面板会加【未作答】前缀，方便事后找出来删掉重问。
+    """
+    _stat("failed")
+    answer_text = _fallback_answer(qtype, options)
+
+    if not answer_text:
+        log.info("未能正常回答（%s），该题型未配置兜底: %s", reason, title[:40])
+        return _failure_response(title, qtype, reason)
+
+    result = {
+        "ok": True,
+        "question": title,
+        "answer": answer_text,
+        "type": qtype,
+        "confidence": 0.0,
+        "cached": False,
+        FALLBACK_FLAG: True,
+        "reason": reason,
+    }
+    log.info("未能正常回答（%s），填入兜底答案 %r: %s", reason, answer_text, title[:40])
+    await asyncio.to_thread(cache.put, title, options, qtype, result, images)
+    return result
 
 
 async def _solve(title: str, options_raw: str, qtype: str, images: list[str]) -> dict[str, Any]:
@@ -373,8 +497,7 @@ async def _solve(title: str, options_raw: str, qtype: str, images: list[str]) ->
         stale_key = cache.make_key(title, options, qtype, images)
         await asyncio.to_thread(cache.delete, stale_key)
 
-    # 空答案重试：次数由 OCS_RETRY_ON_EMPTY 控制（默认 1，即最多问两次）。
-    # 不做时间预算判断——超过脚本 60s 硬超时的风险由启动警告提示。
+    # 失败重试：次数由 OCS_RETRY_ON_EMPTY 控制（默认 1，即最多问两次）。
     max_tries = 1 + max(0, settings.retry_on_empty)
     feedback: list[dict[str, Any]] = []
     tool_name = tool_name_for(qtype)
@@ -392,15 +515,14 @@ async def _solve(title: str, options_raw: str, qtype: str, images: list[str]) ->
 
         reason = result.get("reason")
 
-        # 超时/网络/异常没法喂回去：模型根本没看到这道题。
+        # 不可重试的失败（low_confidence / timeout / network / exception）：
+        # 直接走兜底。
         if reason not in _FEEDBACK_REASONS:
-            _stat("errors")
-            return result
+            return await _fallback(title, options, qtype, images, reason)
 
         if attempt >= max_tries:
-            _stat("empty")
-            log.info("第 %d 次尝试仍失败（%s），放弃: %s", attempt, reason, title[:40])
-            return result
+            log.info("第 %d 次尝试仍失败（%s），改填兜底答案: %s", attempt, reason, title[:40])
+            return await _fallback(title, options, qtype, images, reason)
 
         # 把模型这一轮的原始输出 + 错误说明拼成下一轮的输入。
         # 调用过工具就用 function_call_output 回传，没调工具才用 user 消息。
@@ -414,7 +536,7 @@ async def _solve(title: str, options_raw: str, qtype: str, images: list[str]) ->
             title[:40],
         )
 
-    return _empty_result("unmatched")  # pragma: no cover
+    return _failure_response(title, qtype, "unmatched")  # pragma: no cover
 
 
 @app.api_route("/solve", methods=["GET", "HEAD"])
@@ -438,20 +560,22 @@ async def solve(request: Request) -> JSONResponse:
     _stat("requests")
 
     if not _auth_ok(request):
-        return _JSON({"ok": False, "reason": "unauthorized"}, status_code=401)
+        return _JSON(_failure_response("", "unknown", "unauthorized"), status_code=401)
 
     body = await _read_body(request)
     title = str(body.get("title") or "").strip()
     options_raw = str(body.get("options") or "")
-    qtype = str(body.get("type") or "unknown")
+    qtype = str(body.get("type") or "unknown").strip().lower()
+    if qtype not in ("single", "multiple", "judgement", "completion"):
+        qtype = "unknown"
     images = _parse_images(body.get("images"))
 
     if not title:
-        return _JSON({"ok": False, "reason": "empty_title"}, status_code=200)
+        return _JSON(_failure_response(title, qtype, "empty_title"), status_code=200)
 
     bad_images = _validate_images(images)
     if bad_images:
-        _stat("errors")
+        _stat("failed")
         log.warning(
             "拒绝请求 %s: imgs=%d (上限 %d 张 / %d KB)",
             bad_images,
@@ -459,7 +583,7 @@ async def solve(request: Request) -> JSONResponse:
             settings.max_images,
             settings.max_image_kb,
         )
-        return _JSON({"ok": False, "reason": bad_images}, status_code=200)
+        return _JSON(_failure_response(title, qtype, bad_images), status_code=200)
 
     log.info(
         "solve type=%s opts=%d imgs=%d title=%s",
@@ -508,8 +632,7 @@ def api_dashboard() -> dict[str, Any]:
         "derived": {
             "hit_rate": rate(cumulative["cache_hit"]),
             "ai_rate": rate(cumulative["ai_calls"]),
-            "empty_rate": rate(cumulative["empty"]),
-            "error_rate": rate(cumulative["errors"]),
+            "fail_rate": rate(cumulative["failed"]),
         },
         "cache": {
             **cache_stats,

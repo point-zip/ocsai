@@ -156,8 +156,11 @@ OCS 的连接探测 `probeAnswerer` 先发 **HEAD**，遇到 `405/501` 才退回
 | `OCS_PORT` | `6767` | 端口 |
 | `OCS_API_TOKEN` | 空 | 可选的 `/solve` 令牌。留空即不校验，本机自用推荐留空 |
 | `OCS_ADMIN_TOKEN` | 空 | 独立的管理令牌，只用于删除缓存。留空 = 删除功能关闭 |
-| `OCS_MIN_CONFIDENCE` | `0.55` | 低于该置信度直接 `ok:false`，宁可不填也不填错 |
+| `OCS_MIN_CONFIDENCE` | `0.55` | 低于该置信度视为没答出来，走兜底（见「答不出来时」） |
 | `OCS_RETRY_ON_EMPTY` | `1` | 失败带反馈重试的次数（0 = 不重试）。见「失败反馈重试」 |
+| `OCS_FALLBACK_CHOICE` | 空 | 选择题答不出来时填什么（字母或选项文字）。留空 = 返回错误 |
+| `OCS_FALLBACK_JUDGEMENT` | 空 | 判断题答不出来时填什么（对/错）。留空 = 返回错误 |
+| `OCS_FALLBACK_COMPLETION` | 空 | 填空题答不出来时填什么。留空 = 返回错误 |
 | `OCS_MAX_IMAGES` | `6` | 单题最多图片数，超限整体拒绝 |
 | `OCS_MAX_IMAGE_KB` | `4096` | 单张图片大小上限（KB），超限整体拒绝 |
 | `OCS_CACHE_ENABLED` | `true` | 答案缓存（SQLite） |
@@ -224,29 +227,54 @@ OCS 的连接探测 `probeAnswerer` 先发 **HEAD**，遇到 `405/501` 才退回
 ]
 ```
 
-**会触发重试**：
+**会触发重试**——模型答了，但格式或内容不对，说清错哪它有救：
 
 | reason | 给模型的话 |
 |---|---|
 | `no_payload` | 你没有调用任何工具提交答案 |
 | `unmatched` | 你提交的答案无法对应到题目要求的格式，或者内容为空 |
 | `index_out_of_range` | 你提交的选项字母超出了题目给出的选项范围 |
-| `low_confidence` | 你给出的置信度过低 |
 
-**不会重试**——模型根本没看到这道题，喂什么都白搭：
+**不会重试**：
 
 | reason | 为什么不重试 |
 |---|---|
+| `low_confidence` | 模型说没把握，通常是题目真的缺信息（听力题没音频、看图题没图）。再问几遍也是同一个答案，纯粹白烧 token |
 | `timeout` | 已经耗完 `OCS_AI_TIMEOUT`，再试只会更慢 |
 | `network` | 传输层错误，`ai_client` 内部已退避重试过一次 |
 | `exception` | 程序异常，不是模型的问题 |
 
-> ⚠️ 重试是按配置直接执行的，**不做剩余时间判断**。最坏耗时是
-> `OCS_AI_TIMEOUT × (1 + OCS_RETRY_ON_EMPTY)`。默认 45s 配上 1 次重试，
-> 最坏 90s，已经超过脚本 60s 硬超时——那一次重试等于白烧 token。
-> 启动时 `validate()` 会对此告警。想安全地多试几次，把 `OCS_AI_TIMEOUT` 压到 20 左右。
+> `low_confidence` 这条是踩过坑才加上的：未配备音频的听力题会稳定返回 `confidence: 0`，
+> 带反馈重试三次仍然全是 `0.00`，一道题白烧 4 次调用。
 
-成功的重试会正常写缓存；全部失败不写缓存，下次请求会重新尝试。
+> 重试是按配置直接执行的，不做剩余时间判断。最坏耗时是
+> `OCS_AI_TIMEOUT × (1 + OCS_RETRY_ON_EMPTY)`，超出脚本 60s 硬超时的部分就是白烧的 token。
+
+成功的重试会正常写缓存。
+
+### 答不出来时
+
+重试用尽还拿不到答案（空答案、超时、低置信度都算），服务端怎么收尾由三个配置决定：
+
+| 配置 | 管哪个题型 | 可填什么 |
+|---|---|---|
+| `OCS_FALLBACK_CHOICE` | 单选 / 多选 / 未知 | 字母（`A`/`B`，会映射成页面选项原文），或选项文字 |
+| `OCS_FALLBACK_JUDGEMENT` | 判断 | `对` / `错` / `正确` / `错误` / `true` / `false`，会归一化 |
+| `OCS_FALLBACK_COMPLETION` | 填空 | 任意文字，写进空里 |
+
+**留空 = 该题型不填，直接返回 `ok:false` + `reason`**（保持早先「宁可不填也不填错」的行为）。
+三项都留空就等于关掉了整个兜底功能。
+
+填了的题型，兜底答案**照常写进缓存**，再遇到同一道题直接命中，不会反复烧 token。
+同时带标记方便事后处理：
+
+- 返回体里带 `"fallback": true`，`confidence` 为 `0`，`reason` 是原始失败原因
+- 管理面板里题干前面有 **【未作答】** 前缀，整行黄色左边框，题目文字也是黄色
+- 这类题仍然计入看板的「未能回答」
+
+想清理就在管理面板里找到黄色行逐条删除——删掉后下次再遇到会重新问 AI。
+
+> 标注只加在展示层，库里存的仍是原题干，缓存键不受影响。
 
 ### 关于 60 秒硬超时
 
@@ -387,7 +415,20 @@ location / {
 }
 ```
 
-响应：
+**响应字段是固定的六个**，成功失败都一样，失败时多一个 `reason`：
+
+| 字段 | 说明 |
+|---|---|
+| `ok` | 是否拿到了可用答案 |
+| `question` | 原题干 |
+| `answer` | 答案；`ok:false` 时为空串 |
+| `type` | 题型 |
+| `confidence` | 置信度；兜底和失败时为 `0` |
+| `cached` | 是否来自缓存 |
+| `reason` | 仅失败/兜底时出现，说明为什么没答出来 |
+| `fallback` | 仅兜底时出现，值为 `true` |
+
+成功：
 
 ```json
 {
@@ -400,7 +441,41 @@ location / {
 }
 ```
 
-`ok:false` 时脚本显示"题库没搜索到答案"，**不会乱填**。
+答不出来、且该题型**没配**兜底：
+
+```json
+{
+  "ok": false,
+  "question": "题干",
+  "answer": "",
+  "type": "single",
+  "confidence": 0.0,
+  "cached": false,
+  "reason": "low_confidence"
+}
+```
+
+答不出来、但**配了**兜底：
+
+```json
+{
+  "ok": true,
+  "question": "题干",
+  "answer": "A. 甲",
+  "type": "single",
+  "confidence": 0.0,
+  "cached": false,
+  "fallback": true,
+  "reason": "low_confidence"
+}
+```
+
+`reason` 取值见「失败反馈重试」和「答不出来时」两节。参数问题
+（`empty_title`、`too_many_images`、`image_too_large`）和 `unauthorized`
+也用同一套字段。
+
+> 脚本侧 `handler` 判断的是 `res.ok && res.answer`，`ok:false` 时 `answer`
+> 为空串，脚本会显示「题库没搜索到答案」而不是乱填。
 
 `GET /api/cache` 参数：`page`（默认 1）、`size`（默认 20，上限 200）、
 `q`（在题干和答案里做子串匹配）、`sort`（`recent` 默认 / `hits`）。
@@ -409,9 +484,9 @@ location / {
 
 ```json
 {
-  "stats":   {"requests": 148, "cache_hit": 96, "ai_calls": 52, "errors": 1, "empty": 4},
-  "session": {"requests": 0,   "cache_hit": 0,  "ai_calls": 0,  "errors": 0, "empty": 0},
-  "derived": {"hit_rate": 0.6486, "ai_rate": 0.3514, "empty_rate": 0.027, "error_rate": 0.0068}
+  "stats":   {"requests": 148, "cache_hit": 96, "ai_calls": 52, "failed": 5},
+  "session": {"requests": 0,   "cache_hit": 0,  "ai_calls": 0,  "failed": 0},
+  "derived": {"hit_rate": 0.6486, "ai_rate": 0.3514, "fail_rate": 0.0338}
 }
 ```
 
@@ -441,11 +516,11 @@ location / {
 - 缓存条数与占用（`rows / max_rows`，超 80% 变黄、95% 变红）
 - AI 调用数及占请求比例
 - 总命中次数（含尚未落盘的计数）
-- 空答案数、错误数
+- 未能回答的题目数（空答案和传输层错误合并计数，按题不按次）
 - 缓存开关与 TTL
 - 启动时的配置告警（比如对外监听却没设 token）
 
-**统计是持久化的**。请求数、缓存命中、AI 调用、空答案、错误都累计在 SQLite 的
+**统计是持久化的**。请求数、缓存命中、AI 调用、未能回答都累计在 SQLite 的
 `counters` 表里，重启服务不会归零：
 
 - 卡片上的大数字是**跨重启累计**
@@ -550,7 +625,7 @@ python test_script_sim.py   # 全链路：模拟脚本占位符替换 + handler 
 | 填空题全空 | AI 数错空位数，看题干 `____` 的写法 |
 | 请求 60s 超时 | `OCS_AI_TIMEOUT` 太大或模型太慢 |
 | 一直返回 `index_out_of_range` | AI 给出了页面不存在的选项字母，看日志里的 `letters=` |
-| 一直返回 `low_confidence` | AI 对该题没把握，可调低 `OCS_MIN_CONFIDENCE` |
+| 一直返回 `low_confidence` | AI 对该题没把握（多半缺音频/图片），可调低 `OCS_MIN_CONFIDENCE` 或接受留空 |
 | 返回 `too_many_images` / `image_too_large` | 图片超限，调 `OCS_MAX_IMAGES` / `OCS_MAX_IMAGE_KB` |
 | 管理页删除按钮是灰的 | 服务端没配 `OCS_ADMIN_TOKEN`，删除接口整体关闭 |
 | 点删除提示「管理令牌无效」 | 填的令牌与 `OCS_ADMIN_TOKEN` 不一致，点「令牌」重填 |

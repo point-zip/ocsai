@@ -28,6 +28,9 @@ from normalize import order_insensitive_options
 
 log = logging.getLogger("cache")
 
+# 兜底答案（AI 答不出来时瞎填的）在列表里的前缀标注
+FALLBACK_PREFIX = "【未作答】"
+
 _lock = threading.Lock()
 _conn: sqlite3.Connection | None = None
 
@@ -354,10 +357,15 @@ def list_items(
         except (json.JSONDecodeError, TypeError):
             options_count = 0
 
+        is_fallback = bool(
+            isinstance(data, dict) and data.get("fallback")
+        )
         items.append(
             {
                 "key": key,
-                "question": question,
+                # 兜底答案在题干前加标注，管理面板一眼能看出哪些是瞎填的。
+                # 只改展示，库里存的仍是原题干（缓存键也基于原文，不受影响）。
+                "question": (FALLBACK_PREFIX + question) if is_fallback else question,
                 "qtype": qtype,
                 "answer": data.get("answer", "") if isinstance(data, dict) else "",
                 "confidence": data.get("confidence") if isinstance(data, dict) else None,
@@ -365,6 +373,7 @@ def list_items(
                 "hits": (hits or 0) + pending.get(key, 0),
                 "created_at": created_at,
                 "expired": bool(created_at and created_at < cutoff),
+                "fallback": is_fallback,
             }
         )
     return items, total

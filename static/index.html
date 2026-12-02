@@ -126,6 +126,10 @@
   }
   .row:last-child{border-bottom:none}
   .row:hover{background:#12171e}
+  /* 兜底答案：AI 没答出来、被瞎填的题。左侧一条黄边，扫一眼就能挑出来删 */
+  .row.is-fallback{background:#d299220a;box-shadow:inset 3px 0 0 -1px #d29922}
+  .row.is-fallback:hover{background:#d2992214}
+  .row.is-fallback .q{color:#e3b341}
   .row-main{min-width:0;flex:1}
   .q{
     font-size:13.5px;color:var(--text);font-weight:500;line-height:1.5;
@@ -401,6 +405,9 @@ function renderMetrics(d) {
   const hitTone = reqs === 0 ? "" : hitRate >= 0.5 ? "ok" : hitRate > 0 ? "warn" : "danger";
   // stats 是跨重启累计，session 是本次进程——两个都给，避免误读成「刚启动就这么多」
   const sessTag = (k) => ` · 本次 +${num(sess[k] || 0)}`;
+  // 失败率配色：没有失败是常态，不染绿；有失败就提示
+  const failRate = dv.fail_rate || 0;
+  const failTone = (st.failed || 0) === 0 ? "" : failRate > 0.2 ? "danger" : "warn";
 
   $("subline").textContent = `${d.model} · effort ${d.effort} · 统计为累计值`;
 
@@ -413,10 +420,9 @@ function renderMetrics(d) {
     metric("AI 调用", num(st.ai_calls), `占请求 ${pct(dv.ai_rate)}${sessTag("ai_calls")}`),
     metric("总命中次数", num(cv.total_hits),
       cv.pending_hits ? `含待落盘 ${num(cv.pending_hits)}` : `TTL ${num(cv.ttl_days)} 天`),
-    metric("空答案", num(st.empty), `占请求 ${pct(dv.empty_rate)}${sessTag("empty")}`,
-      (st.empty || 0) > 0 ? "warn" : ""),
-    metric("错误", num(st.errors), `占请求 ${pct(dv.error_rate)}${sessTag("errors")}`,
-      (st.errors || 0) > 0 ? "danger" : ""),
+    metric("未能回答", num(st.failed),
+      `占请求 ${pct(dv.fail_rate)}${sessTag("failed")}`,
+      failTone),
     metric("缓存开关", cv.enabled ? "启用" : "关闭",
       cv.enabled ? `TTL ${num(cv.ttl_days)} 天` : "命中与写入均已停用",
       cv.enabled ? "" : "warn"),
@@ -463,7 +469,8 @@ function rowHtml(it) {
   const hasConf = typeof it.confidence === "number";
 
   // 六个格子恒定输出，缺内容的用空 span 占位，否则 grid 列会错位
-  return `<div class="row" data-key="${esc(it.key)}">
+  // 兜底答案的题干由后端加好【未作答】前缀，这里只做视觉区分，不重复标注
+  return `<div class="row${it.fallback ? " is-fallback" : ""}" data-key="${esc(it.key)}">
     <div class="row-main">
       <div class="q" title="${esc(it.question)}">${esc(it.question || "(无题干)")}</div>
       <div class="answer-line">
