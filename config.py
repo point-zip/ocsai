@@ -60,7 +60,6 @@ class Settings:
     model: str
     reasoning_effort: str
     ai_timeout: float
-    use_json_schema: bool
     host: str
     port: int
     api_token: str
@@ -116,7 +115,6 @@ def load_settings() -> Settings:
         model=_s("OCS_MODEL", "gpt-4.1-mini"),
         reasoning_effort=_s("OCS_REASONING_EFFORT", "low"),
         ai_timeout=_f("OCS_AI_TIMEOUT", 45.0),
-        use_json_schema=_b("OCS_USE_JSON_SCHEMA", True),
         host=_s("OCS_HOST", "127.0.0.1"),
         port=_i("OCS_PORT", 6767),
         api_token=_s("OCS_API_TOKEN", ""),

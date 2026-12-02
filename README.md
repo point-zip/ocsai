@@ -150,13 +150,14 @@ OCS 的连接探测 `probeAnswerer` 先发 **HEAD**，遇到 `405/501` 才退回
 | `OCS_MODEL` | `gpt-4.1-mini` | 需支持 Responses API；图片题需支持视觉输入 |
 | `OCS_REASONING_EFFORT` | `low` | 思考等级：`low` / `medium` / `high` |
 | `OCS_AI_TIMEOUT` | `45` | 单次 AI 超时（秒），**必须 < 58** |
-| `OCS_USE_JSON_SCHEMA` | `true` | 网关不支持结构化输出时设 `false` |
+| `OCS_ANSWER_STYLE` | — | ~~已移除~~，现在固定走 tool call |
+| `OCS_USE_JSON_SCHEMA` | — | ~~已移除~~，同上 |
 | `OCS_HOST` | `127.0.0.1` | 监听地址，默认仅本机 |
 | `OCS_PORT` | `6767` | 端口 |
 | `OCS_API_TOKEN` | 空 | 可选的 `/solve` 令牌。留空即不校验，本机自用推荐留空 |
 | `OCS_ADMIN_TOKEN` | 空 | 独立的管理令牌，只用于删除缓存。留空 = 删除功能关闭 |
 | `OCS_MIN_CONFIDENCE` | `0.55` | 低于该置信度直接 `ok:false`，宁可不填也不填错 |
-| `OCS_RETRY_ON_EMPTY` | `1` | 空答案重试次数（0 = 不重试）。见下方「空答案重试」 |
+| `OCS_RETRY_ON_EMPTY` | `1` | 失败带反馈重试的次数（0 = 不重试）。见「失败反馈重试」 |
 | `OCS_MAX_IMAGES` | `6` | 单题最多图片数，超限整体拒绝 |
 | `OCS_MAX_IMAGE_KB` | `4096` | 单张图片大小上限（KB），超限整体拒绝 |
 | `OCS_CACHE_ENABLED` | `true` | 答案缓存（SQLite） |
@@ -180,6 +181,73 @@ OCS 的连接探测 `probeAnswerer` 先发 **HEAD**，遇到 `405/501` 才退回
 已知边界：位置相关选项（「以上都是」「A 和 B 均正确」）打乱后语义本身就会变，
 这类题命中缓存可能返回与原顺序绑定的答案。
 
+### 答案结构化：tool call
+
+服务端用 **function calling** 约束模型输出，而不是把三个字段打包成一个 JSON schema。
+两个工具按题型二选一，通过 `tool_choice` 强制指定：
+
+| 工具 | 用于 | 参数 |
+|---|---|---|
+| `answer_choice` | 单选 / 多选 / 判断 | `letters`、`confidence` |
+| `answer_blank` | 填空 | `blanks`、`confidence` |
+
+比原来的单一 JSON schema 强在两点：
+
+1. **`letters` 带 `enum`**，取值被卡死成页面上真实存在的选项字母（4 个选项就是 `["A","B","C","D"]`）。
+   模型再也没法幻觉出 `E`——以前只能靠 `index_out_of_range` 事后拦截，现在从 schema 层就堵住了。
+2. **`tool_choice` 强制调用**，模型不接受就是格式错误，不会只回一段自由文本。
+
+**只有这一条路**：没有 `json_schema` / 纯文本的降级通道。网关不支持 `tools`
+就直接返回 `400`，日志里能看到 `AI 请求失败 400`。这种网关用不了本项目。
+
+### 失败反馈重试
+
+模型第一次没交出可用答案时，服务端会把**它上一轮的原始输出连同错误说明**
+一起发回去，让它看到自己错在哪再答一遍。次数由 `OCS_RETRY_ON_EMPTY` 控制（默认 1）。
+
+回传方式按工具调用协议来，不是硬塞一条提示：
+
+| 上一轮发生了什么 | 反馈怎么发 |
+|---|---|
+| 调用了工具但答案不可用 | 先回填那条 `function_call`，再补一条 **`function_call_output`**，内容是错误说明 |
+| 根本没调工具（只回文本） | 没有工具结果可回填，用一条 user 消息要求重新作答 |
+
+第二轮的 `input` 长这样：
+
+```json
+[
+  {"role": "user", "content": [{"type": "input_text", "text": "题型：单选题\n题目：…"}]},
+  {"type": "function_call", "name": "answer_choice",
+   "arguments": "{\"letters\": [\"Z\"], \"confidence\": 0.9}", "call_id": "call_1"},
+  {"type": "function_call_output", "call_id": "call_1",
+   "output": "错误：你提交的选项字母超出了题目给出的选项范围。请重新调用 answer_choice 提交正确答案。"}
+]
+```
+
+**会触发重试**：
+
+| reason | 给模型的话 |
+|---|---|
+| `no_payload` | 你没有调用任何工具提交答案 |
+| `unmatched` | 你提交的答案无法对应到题目要求的格式，或者内容为空 |
+| `index_out_of_range` | 你提交的选项字母超出了题目给出的选项范围 |
+| `low_confidence` | 你给出的置信度过低 |
+
+**不会重试**——模型根本没看到这道题，喂什么都白搭：
+
+| reason | 为什么不重试 |
+|---|---|
+| `timeout` | 已经耗完 `OCS_AI_TIMEOUT`，再试只会更慢 |
+| `network` | 传输层错误，`ai_client` 内部已退避重试过一次 |
+| `exception` | 程序异常，不是模型的问题 |
+
+> ⚠️ 重试是按配置直接执行的，**不做剩余时间判断**。最坏耗时是
+> `OCS_AI_TIMEOUT × (1 + OCS_RETRY_ON_EMPTY)`。默认 45s 配上 1 次重试，
+> 最坏 90s，已经超过脚本 60s 硬超时——那一次重试等于白烧 token。
+> 启动时 `validate()` 会对此告警。想安全地多试几次，把 `OCS_AI_TIMEOUT` 压到 20 左右。
+
+成功的重试会正常写缓存；全部失败不写缓存，下次请求会重新尝试。
+
 ### 关于 60 秒硬超时
 
 脚本里 `AnswerWrapperHandlerConfig.timeout_seconds = 60` 是**硬编码**的
@@ -190,31 +258,7 @@ OCS 的连接探测 `probeAnswerer` 先发 **HEAD**，遇到 `405/501` 才退回
 
 ### 空答案重试
 
-AI 没给出可用答案时会自动再问一次，次数由 `OCS_RETRY_ON_EMPTY` 控制（默认 1，即最多两次）。
-
-**会重试**——这些说明模型没答到点子上，再问一次有意义：
-
-| reason | 含义 |
-|---|---|
-| `no_payload` | AI 返回空内容，或输出无法解析 |
-| `unmatched` | 归一化后凑不出有效答案（含空答案） |
-| `index_out_of_range` | 给了页面不存在的选项字母 |
-
-**不会重试**——再问一次也是白问：
-
-| reason | 为什么不重试 |
-|---|---|
-| `timeout` | 已经耗完 `OCS_AI_TIMEOUT`，再试只会更慢 |
-| `network` | 传输层错误，`ai_client` 内部已退避重试过一次 |
-| `exception` | 程序异常，不是模型的问题 |
-| `low_confidence` | 模型自己说没把握，重问大概率还是没把握 |
-
-> ⚠️ 重试是按配置直接执行的，**不做剩余时间判断**。最坏耗时是
-> `OCS_AI_TIMEOUT × (1 + OCS_RETRY_ON_EMPTY)`。默认 45s 配上 1 次重试，
-> 最坏 90s，已经超过脚本 60s 硬超时——那一次重试等于白烧 token。
-> 启动时 `validate()` 会对此告警。想安全地多试几次，把 `OCS_AI_TIMEOUT` 压到 20 左右。
-
-成功的重试会正常写缓存；全部失败不写缓存，下次请求会重新尝试。
+见上面的「失败反馈重试」——重试时会把错误信息一起发回给模型。
 
 ---
 

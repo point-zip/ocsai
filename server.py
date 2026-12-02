@@ -27,7 +27,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 
 import cache
-from ai_client import ask_ai
+from ai_client import ask_ai, build_feedback, tool_name_for
 from config import settings
 from normalize import (
     DEFAULT_SEPARATORS,
@@ -221,9 +221,21 @@ def _is_meaningful_answer(answer: Any) -> bool:
     return True
 
 
-# 空答案类失败：这些结果说明模型没给出可用答案，值得再问一次。
-# 传输层错误和 429/5xx 已经在 ai_client 内部重试过，不在这里重复。
-_EMPTY_REASONS = frozenset({"no_payload", "unmatched", "index_out_of_range"})
+# 可以用反馈重试的失败：模型这一轮确实回了东西，只是答案不可用。
+# 把它的原始输出 + 哪里不对一起发回去，第二遍通常能改对。
+# 传输层/超时类不在其中：模型根本没看到这道题，喂什么都没用。
+_FEEDBACK_REASONS = frozenset(
+    {"no_payload", "unmatched", "index_out_of_range", "low_confidence"}
+)
+
+# 把 reason 翻译成给模型看的话。写成人话而不是错误码，
+# 模型更容易理解自己错在哪。
+_REASON_HINT = {
+    "no_payload": "你没有调用任何工具提交答案",
+    "unmatched": "你提交的答案无法对应到题目要求的格式，或者内容为空",
+    "index_out_of_range": "你提交的选项字母超出了题目给出的选项范围",
+    "low_confidence": "你给出的置信度过低",
+}
 
 
 def _empty_result(reason: str) -> dict[str, Any]:
@@ -236,29 +248,33 @@ async def _attempt(
     options: list[str],
     qtype: str,
     images: list[str],
-) -> dict[str, Any]:
-    """调一次 AI 并构造答案。成功返回带 ok:true 的完整结果，失败返回 ok:false。
+    feedback: list[dict[str, Any]] | None = None,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """调一次 AI 并构造答案，返回 (result, output_items)。
 
     不写缓存：写不写由调用方决定，重试时中间失败的结果不该落盘。
+    output_items 是模型这一轮的原始输出，调用方拿去做反馈重试。
     """
     try:
         _stat("ai_calls")
-        payload = await ask_ai(title, options, qtype, images)
+        payload, output_items = await ask_ai(
+            title, options, qtype, images, feedback
+        )
     except httpx.TimeoutException:
         _stat("errors")
         log.warning("AI 超时 %ss，题目: %s", settings.ai_timeout, title[:40])
-        return _empty_result("timeout")
+        return _empty_result("timeout"), []
     except httpx.HTTPError as e:
         _stat("errors")
         log.error("AI 网络错误: %s", e)
-        return _empty_result("network")
+        return _empty_result("network"), []
     except Exception as e:  # noqa: BLE001
         _stat("errors")
         log.exception("AI 调用异常: %s", e)
-        return _empty_result("exception")
+        return _empty_result("exception"), []
 
     if not payload:
-        return _empty_result("no_payload")
+        return _empty_result("no_payload"), output_items
 
     confidence = payload.get("confidence")
     # bool 是 int 的子类：模型返回 true 时不能被当成 1.0
@@ -267,12 +283,12 @@ async def _attempt(
     confidence = float(confidence)
     if confidence < settings.min_confidence:
         log.info(
-            "置信度 %.2f 低于阈值 %.2f，拒绝作答: %s",
+            "置信度 %.2f 低于阈值 %.2f: %s",
             confidence,
             settings.min_confidence,
             title[:40],
         )
-        return _empty_result("low_confidence")
+        return _empty_result("low_confidence"), output_items
 
     letters = payload.get("letters") or []
     blanks = payload.get("blanks") or []
@@ -305,7 +321,7 @@ async def _attempt(
                     len(options),
                     title[:40],
                 )
-                return _empty_result("index_out_of_range")
+                return _empty_result("index_out_of_range"), output_items
             picked = [options[i] for i in idxs]
             if picked:
                 if qtype == "judgement":
@@ -321,23 +337,20 @@ async def _attempt(
         if not answer_text and isinstance(blanks, list) and blanks:
             answer_text = build_answer_string(qtype, str(blanks[0]), options)
 
-    # 纯文本兜底：模型未按 JSON 输出时，payload 里只有 text
-    if not answer_text:
-        _text = payload.get("text")
-        if isinstance(_text, str) and _text.strip():
-            answer_text = build_answer_string(qtype, _text.strip(), options)
-
     if not _is_meaningful_answer(answer_text):
-        return _empty_result("unmatched")
+        return _empty_result("unmatched"), output_items
 
-    return {
-        "ok": True,
-        "question": title,
-        "answer": answer_text,
-        "type": qtype,
-        "confidence": confidence,
-        "cached": False,
-    }
+    return (
+        {
+            "ok": True,
+            "question": title,
+            "answer": answer_text,
+            "type": qtype,
+            "confidence": confidence,
+            "cached": False,
+        },
+        output_items,
+    )
 
 
 async def _solve(title: str, options_raw: str, qtype: str, images: list[str]) -> dict[str, Any]:
@@ -363,8 +376,13 @@ async def _solve(title: str, options_raw: str, qtype: str, images: list[str]) ->
     # 空答案重试：次数由 OCS_RETRY_ON_EMPTY 控制（默认 1，即最多问两次）。
     # 不做时间预算判断——超过脚本 60s 硬超时的风险由启动警告提示。
     max_tries = 1 + max(0, settings.retry_on_empty)
+    feedback: list[dict[str, Any]] = []
+    tool_name = tool_name_for(qtype)
+
     for attempt in range(1, max_tries + 1):
-        result = await _attempt(title, options, qtype, images)
+        result, output_items = await _attempt(
+            title, options, qtype, images, feedback
+        )
 
         if result.get("ok"):
             if attempt > 1:
@@ -374,24 +392,27 @@ async def _solve(title: str, options_raw: str, qtype: str, images: list[str]) ->
 
         reason = result.get("reason")
 
-        # 只有空答案类失败才重试；超时/网络/低置信度再问一次也是白问
-        if reason not in _EMPTY_REASONS:
-            _stat("empty" if reason in ("no_payload", "unmatched") else "errors")
+        # 超时/网络/异常没法喂回去：模型根本没看到这道题。
+        if reason not in _FEEDBACK_REASONS:
+            _stat("errors")
             return result
 
-        if attempt < max_tries:
-            log.info(
-                "第 %d/%d 次尝试空答案（%s），重试: %s",
-                attempt,
-                max_tries,
-                reason,
-                title[:40],
-            )
-            continue
+        if attempt >= max_tries:
+            _stat("empty")
+            log.info("第 %d 次尝试仍失败（%s），放弃: %s", attempt, reason, title[:40])
+            return result
 
-        _stat("empty")
-        log.info("第 %d 次尝试仍为空答案（%s），放弃: %s", attempt, reason, title[:40])
-        return result
+        # 把模型这一轮的原始输出 + 错误说明拼成下一轮的输入。
+        # 调用过工具就用 function_call_output 回传，没调工具才用 user 消息。
+        hint = _REASON_HINT.get(reason, f"上一次提交失败（{reason}）")
+        feedback = build_feedback(output_items, hint, tool_name)
+        log.info(
+            "第 %d/%d 次失败（%s），带错误反馈重试: %s",
+            attempt,
+            max_tries,
+            reason,
+            title[:40],
+        )
 
     return _empty_result("unmatched")  # pragma: no cover
 
