@@ -24,7 +24,7 @@ import time
 from typing import Any
 
 from config import settings
-from normalize import order_insensitive_options
+from normalize import choice_rows, order_insensitive_options, remap_answer
 
 log = logging.getLogger("cache")
 
@@ -83,6 +83,15 @@ def _connect() -> sqlite3.Connection:
 
 
 def make_key(
+    title: str, options: list[str], qtype: str,
+    images: list[str] | tuple[str, ...] = (),
+) -> str:
+    if qtype in ('single', 'multiple'):
+        options = [text for _, text in choice_rows(options)]
+    return legacy_key(title, options, qtype, images)
+
+
+def legacy_key(
     title: str,
     options: list[str],
     qtype: str,
@@ -207,11 +216,19 @@ def get(
             ).fetchone()
             if not row:
                 return None
+            payload = json.loads(row[0])
+            if qtype in ('single', 'multiple') and options and payload.get('answer'):
+                current = [text for _, text in choice_rows(options)]
+                mapped = remap_answer(payload['answer'], current)
+                if mapped is not None:
+                    payload['answer'] = mapped
+                elif not payload.get('fallback'):
+                    return None
             _hits_buf[key] = _hits_buf.get(key, 0) + 1
             _hits_total += 1
             if _hits_total >= _HITS_FLUSH_EVERY or len(_hits_buf) >= _HITS_FLUSH_EVERY:
                 _flush_hits(conn)
-        return json.loads(row[0])
+        return payload
     except (sqlite3.Error, json.JSONDecodeError) as e:
         log.warning("缓存读取失败: %s", e)
         return None
@@ -235,6 +252,7 @@ def put(
                 INSERT INTO answers(key, question, options, qtype, payload, created_at, hits)
                 VALUES(?,?,?,?,?,?,0)
                 ON CONFLICT(key) DO UPDATE SET
+                    options=excluded.options,
                     payload=excluded.payload,
                     created_at=excluded.created_at
                 """,

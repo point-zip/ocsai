@@ -75,6 +75,33 @@ def split_options(options: str | None) -> list[str]:
     return [ln.strip() for ln in lines]
 
 
+def choice_rows(options: list[str]) -> list[tuple[int, str]]:
+    """仅折叠完整的 A/正文/B/正文…；保留原行号和有歧义的字母选项。"""
+    if (4 <= len(options) <= 52 and len(options) % 2 == 0
+            and all(label == chr(65 + i) for i, label in enumerate(options[::2]))
+            and all(text and not re.fullmatch(r'[a-zA-Z]', text)
+                    for text in options[1::2])):
+        return [(i, options[i]) for i in range(1, len(options), 2)]
+    return list(enumerate(options))
+
+
+def remap_answer(answer: str, options: list[str]) -> str | None:
+    """按正文找回当前页面的选项；不猜测重复正文对应的编号。"""
+    sep = DEFAULT_SEPARATORS[0]
+    lookup: dict[str, list[str]] = {}
+    for option in options:
+        lookup.setdefault(canonical_option(option), []).append(option)
+    # 优先完整匹配，避免把 C# 等选项里的符号当成旧版分隔符。
+    for delimiter in (None, sep, '#'):
+        if delimiter and delimiter not in answer:
+            continue
+        parts = answer.split(delimiter) if delimiter else [answer]
+        keys = [canonical_option(part) for part in parts]
+        if all(key and len(lookup.get(key, [])) == 1 for key in keys):
+            return sep.join(lookup[key][0] for key in keys)
+    return None
+
+
 def canonical_option(option: str) -> str:
     """选项的归一化指纹文本（去前缀 + 去标点 + 小写），供缓存键使用。"""
     return normalize(option)
