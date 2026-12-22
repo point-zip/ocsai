@@ -32,6 +32,7 @@ from config import settings
 from normalize import (
     DEFAULT_SEPARATORS,
     build_answer_string,
+    choice_rows,
     letters_to_indices,
     match_text_to_options,
     resolve_judgement,
@@ -482,6 +483,8 @@ async def _solve(title: str, options_raw: str, qtype: str, images: list[str]) ->
     qtype = (qtype or "").strip().lower()
     if qtype not in ("single", "multiple", "judgement", "completion"):
         qtype = "unknown"
+    if qtype in ("single", "multiple"):
+        options = [text for _, text in choice_rows(options)]
 
     # 缓存是同步 SQLite，丢线程池：不能在事件循环里 fsync 阻塞整个服务。
     cached = await asyncio.to_thread(cache.get, title, options, qtype, images)
